@@ -32,6 +32,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var settingsController: SettingsController?
     let findController = FindController()
     let occurrenceController = OccurrenceController()
+    let statusBar = StatusBar()
+    private var statusUpdatePending = false
+    private var syntaxMenu: NSMenu?
     private var startupURLs: [URL] = []
     private var cliWaits: [URL: (request: CLIWaitRequest, tabs: [UUID: URL])] = [:]
     /// Closed this launch; older notes reopen from the archive, newest first.
@@ -113,6 +116,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         root.addSubview(header)
         root.addSubview(findController.panel)
+        statusBar.syntaxButton.target = self
+        statusBar.syntaxButton.action = #selector(showSyntaxMenu)
+        statusBar.isHidden = !preferences.showsStatusBar
+        root.addSubview(statusBar)
+        occurrenceController.onChange = { [weak self] in self?.scheduleStatusUpdate() }
         findController.onVisibilityChange = { [weak self] in
             guard let self else { return }
             self.occurrenceController.setSuspended(self.findController.isVisible)
@@ -164,12 +172,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             tab.needsLayout = true
             tab.layoutSubtreeIfNeeded()
         }
+        let statusHeight = preferences.showsStatusBar ? StatusBar.height : 0
         if let currentID, let pane = editors[currentID] {
             let findHeight = findController.isVisible ? FindPanel.height : 0
-            pane.scroll.frame = NSRect(x: 0, y: headerHeight, width: root.bounds.width, height: max(0, root.bounds.height - headerHeight - findHeight))
+            pane.scroll.frame = NSRect(x: 0, y: headerHeight, width: root.bounds.width,
+                height: max(0, root.bounds.height - headerHeight - findHeight - statusHeight))
             pane.layoutEditor()
         }
-        findController.panel.frame = NSRect(x: 0, y: root.bounds.height - FindPanel.height, width: root.bounds.width, height: FindPanel.height)
+        // Find opens above the status bar, so the cursor position stays visible while searching.
+        findController.panel.frame = NSRect(x: 0, y: root.bounds.height - statusHeight - FindPanel.height, width: root.bounds.width, height: FindPanel.height)
+        statusBar.frame = NSRect(x: 0, y: root.bounds.height - StatusBar.height, width: root.bounds.width, height: StatusBar.height)
         // Keep native traffic lights in the same compact row as the custom tabs.
         for (index, kind) in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].enumerated() {
             guard let button = window.standardWindowButton(kind), let host = button.superview else { continue }
@@ -216,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 fontFamily: preferences.fontFamily, stylesMarkdown: preferences.stylesMarkdown, record: record)
             pane.applyAppearance(brightness: preferences.brightness, showsLineNumbers: preferences.showsLineNumbers)
             pane.textView.delegate = self
+            pane.syntax.onAnalyzed = { [weak self] in self?.scheduleStatusUpdate() }
             editors[id] = pane
         }
         currentID = id
@@ -228,6 +241,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         window.makeFirstResponder(pane.textView)
         findController.bind(pane.textView)
         occurrenceController.bind(pane.textView)
+        updateStatusBar()
+    }
+
+    /// Coalesces the several notifications one keystroke produces into a single update.
+    func scheduleStatusUpdate() {
+        guard preferences.showsStatusBar, !statusUpdatePending else { return }
+        statusUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.statusUpdatePending = false
+            self?.updateStatusBar()
+        }
+    }
+    func updateStatusBar() {
+        guard preferences.showsStatusBar, let id = currentID, let pane = editors[id] else { return }
+        let editor = pane.textView
+        let selections = (editor as? EditorTextView)?.editingSelectedRanges.map(\.rangeValue) ?? [editor.selectedRange()]
+        let position = StatusText.position(source: editor.string as NSString, lines: pane.lineNumbers.lines, selections: selections)
+        var occurrences = ""
+        if let matches = occurrenceController.matches, matches.ranges.count > 1 {
+            let selected = selections.filter { $0.length > 0 }
+            occurrences = StatusText.occurrences(total: matches.all(including: selected).count, selected: selected.count)
+        }
+        let language = pane.syntax.override ?? pane.syntax.language
+        statusBar.update(position: position, occurrences: occurrences, syntax: language.displayName)
+    }
+    @objc private func showSyntaxMenu(_ sender: NSButton) {
+        syntaxMenu?.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
     }
 
     func flush() throws {
@@ -283,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         pane.dirty = true
         findController.documentDidChange()
         occurrenceController.documentDidChange()
+        scheduleStatusUpdate()
         // Hashing the whole document belongs to the delayed save, not the typing path.
         window.isDocumentEdited = store.records[id]?.filePath != nil
         scheduleSave()
@@ -293,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if let id = currentID, notification.object as? NSTextView === editors[id]?.textView {
             findController.selectionDidChange()
             occurrenceController.selectionDidChange()
+            scheduleStatusUpdate()
         }
     }
     func undoManager(for view: NSTextView) -> UndoManager? {
@@ -537,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         perform {
             try store.setSyntax(id, language: language.flatMap(NoteLanguage.init(rawValue:)))
             pane.syntax.override = store.records[id]?.syntaxOverride
+            updateStatusBar()
         }
     }
 
@@ -551,6 +594,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     @objc private func toggleStyledMarkdown(_ sender: Any?) {
         var updated = preferences
         updated.stylesMarkdown.toggle()
+        applyPreferences(updated)
+    }
+    @objc private func toggleStatusBar(_ sender: Any?) {
+        var updated = preferences
+        updated.showsStatusBar.toggle()
         applyPreferences(updated)
     }
     @objc private func changeOpacity(_ sender: NSMenuItem) {
@@ -571,6 +619,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             pane.applyAppearance(brightness: preferences.brightness, showsLineNumbers: preferences.showsLineNumbers)
             pane.setStylesMarkdown(preferences.stylesMarkdown)
         }
+        statusBar.isHidden = !preferences.showsStatusBar
+        layoutWindow()
+        updateStatusBar()
         settingsController?.refresh(preferences)
     }
     @objc private func showSettings(_ sender: Any?) {
@@ -709,6 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         item(view, "Reset Text Size", #selector(resetFont), "0", target: self)
         view.addItem(.separator())
         item(view, "Styled Markdown", #selector(toggleStyledMarkdown), "m", [.command, .shift], target: self)
+        item(view, "Status Bar", #selector(toggleStatusBar), "/", target: self)
         view.addItem(.separator())
         let opacityMenu = NSMenu(title: "Background")
         let opacityParent = view.addItem(withTitle: "Background", action: nil, keyEquivalent: "")
@@ -719,6 +771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         item(view, "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
         let syntaxMenu = submenu("Syntax")
+        self.syntaxMenu = syntaxMenu
         item(syntaxMenu, "Detect Automatically", #selector(setSyntax), target: self)
         syntaxMenu.addItem(.separator())
         for language in NoteLanguage.allCases {
@@ -766,6 +819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return NSApp.keyWindow == nil || NSApp.keyWindow === window
         }
         if menuItem.action == #selector(toggleStyledMarkdown) { menuItem.state = preferences.stylesMarkdown ? .on : .off }
+        if menuItem.action == #selector(toggleStatusBar) { menuItem.state = preferences.showsStatusBar ? .on : .off }
         if menuItem.action == #selector(changeOpacity) { menuItem.state = Int((preferences.opacity * 100).rounded()) == menuItem.tag ? .on : .off }
         return true
     }

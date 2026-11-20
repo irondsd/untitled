@@ -17,6 +17,8 @@ final class OccurrenceController {
     private var suspended = false
     private(set) var matches: SelectionMatches?
     private(set) var isSearching = false
+    /// Called after matches appear or clear, for the status bar's occurrence count.
+    var onChange: (() -> Void)?
 
     func bind(_ textView: NSTextView) {
         clear()
@@ -62,6 +64,7 @@ final class OccurrenceController {
                 guard let self, self.revision == version, self.editor === editor, !self.suspended else { return }
                 self.isSearching = false
                 self.matches = found
+                defer { self.onChange?() }
                 if let editor, let found, found.ranges.count > 1 {
                     let color = NSColor.systemYellow.withAlphaComponent(0.20)
                     // Overlapping literals (runs of spaces) highlight only what ⇧⌘D would select.
@@ -147,6 +150,7 @@ final class OccurrenceController {
         needle = nil
         lastAdded = nil
         lastSelections = []
+        onChange?()
         // Find owns temporary backgrounds while it is open. Never remove its highlights.
         if !suspended, let editor {
             editor.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: (editor.string as NSString).length))

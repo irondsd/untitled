@@ -534,6 +534,28 @@ extension AppDelegate {
                 selectNextOccurrence()
                 try await waitForOccurrences()
                 try check(occurrenceView.selectedRanges.count == 3, "rapid Command-D presses queue while matching runs")
+                updateStatusBar()
+                try check(statusBar.occurrences.stringValue == "3 of 3 occurrences"
+                    && statusBar.position.stringValue == "Ln 1, Col 3 · 3 selections (12 chars)",
+                    "status bar reports multiple selections and selected occurrences")
+                let savedSelections = (occurrenceView as! EditorTextView).editingSelectedRanges
+                occurrenceView.setSelectedRange(NSRange(location: 31, length: 0))
+                try await waitForOccurrences()
+                updateStatusBar()
+                try check(statusBar.position.stringValue == "Ln 2, Col 4" && statusBar.occurrences.stringValue.isEmpty,
+                    "status bar shows the caret's logical line and column")
+                let statusFrame = statusBar.frame, editorHeight = occurrencePane.scroll.frame.height
+                try check(!statusBar.isHidden && statusFrame.maxY == root.bounds.height
+                    && occurrencePane.scroll.frame.maxY == statusFrame.minY, "status bar sits below the editor")
+                let statusItem = NSApp.mainMenu!.items.compactMap(\.submenu).flatMap(\.items).first { $0.title == "Status Bar" }!
+                try check(NSApp.sendAction(statusItem.action!, to: statusItem.target, from: statusItem)
+                    && statusBar.isHidden && occurrencePane.scroll.frame.height == editorHeight + StatusBar.height
+                    && !EditorPreferences(defaults: preferencesDefaults).showsStatusBar,
+                    "View ▸ Status Bar hides the bar, gives the editor its space, and persists")
+                _ = NSApp.sendAction(statusItem.action!, to: statusItem.target, from: statusItem)
+                try check(!statusBar.isHidden && occurrencePane.scroll.frame.height == editorHeight, "View ▸ Status Bar shows it again")
+                (occurrenceView as! EditorTextView).setEditingSelectedRanges(savedSelections) // Later checks continue from these.
+                try await waitForOccurrences()
                 newTab(nil)
                 let spaceView = editors[currentID!]!.textView
                 spaceView.insertText("        a\n      b\n", replacementRange: spaceView.selectedRange())

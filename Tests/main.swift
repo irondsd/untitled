@@ -926,6 +926,24 @@ do {
     try check(try FileManager.default.destinationOfSymbolicLink(atPath: installed.path) == missingLauncher.path,
         "CLI installer preserves the dangling link")
 
+    do {
+        let text = "ab📝c\nsecond line\r\nthird" as NSString
+        let lines = LogicalLines(text as String)
+        func at(_ ranges: [NSRange]) -> String { StatusText.position(source: text, lines: lines, selections: ranges) }
+        try check(at([NSRange(location: 0, length: 0)]) == "Ln 1, Col 1", "status bar starts at line 1, column 1")
+        try check(at([NSRange(location: 4, length: 0)]) == "Ln 1, Col 4", "status bar columns count an emoji as one character")
+        try check(at([NSRange(location: 6, length: 0)]) == "Ln 2, Col 1", "status bar moves to the next logical line after LF")
+        try check(at([NSRange(location: 20, length: 2)]) == "Ln 3, Col 2 · 2 chars selected", "status bar counts after CRLF and shows a selection")
+        try check(at([NSRange(location: 2, length: 2)]) == "Ln 1, Col 3 · 1 char selected", "status bar counts a selected emoji as one character")
+        try check(at([NSRange(location: 0, length: 9)]) == "Ln 1, Col 1 · 8 chars, 2 lines selected", "status bar reports lines a selection spans")
+        try check(at([NSRange(location: 0, length: 6)]) == "Ln 1, Col 1 · 5 chars selected", "a selection ending after a line break stays on one line")
+        try check(at([NSRange(location: 6, length: 6), NSRange(location: 19, length: 4)]) == "Ln 2, Col 1 · 2 selections (10 chars)",
+            "status bar summarizes multiple selections")
+        try check(StatusText.occurrences(total: 1, selected: 1).isEmpty, "a single occurrence is not reported")
+        try check(StatusText.occurrences(total: 7, selected: 1) == "7 occurrences", "status bar counts occurrences of a selection")
+        try check(StatusText.occurrences(total: 7, selected: 3) == "3 of 7 occurrences", "status bar shows selected occurrences")
+    }
+
     let privilegedInstall = CLIInstaller.scriptSource(launcher: launcher, directory: bin)
     compileError = nil
     try check(NSAppleScript(source: privilegedInstall)?.compileAndReturnError(&compileError) == true && compileError == nil,

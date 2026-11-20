@@ -20,6 +20,8 @@ final class SyntaxHighlighter {
     /// A manually chosen format; nil follows automatic detection.
     var override: NoteLanguage? { didSet { if override != oldValue { refresh() } } }
     private(set) var isHighlighting = false
+    /// Called on the main thread after analysis, so the status bar can show the detected format.
+    var onAnalyzed: (() -> Void)?
     /// Fonts, spacing and code backgrounds for formats that describe typography.
     let styler: EditorStyler
 
@@ -62,6 +64,7 @@ final class SyntaxHighlighter {
                 self.cancellation = nil
                 self.styler.apply(result.styles)
                 self.paint(force: true)
+                self.onAnalyzed?()
             }
         }
         work = task
@@ -81,6 +84,7 @@ final class SyntaxHighlighter {
         isHighlighting = false
         styler.apply(result.styles)
         paint(force: true)
+        onAnalyzed?()
     }
     /// Repaints as the visible text changes; call once the editor sits in its scroll view.
     func track(_ clip: NSClipView) {

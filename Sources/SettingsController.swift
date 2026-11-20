@@ -11,6 +11,8 @@ struct EditorPreferences: Equatable {
     /// Markdown headings, emphasis, code and tables get sizes, spacing, backgrounds and grids.
     /// Off leaves colors only, for editing the raw syntax.
     var stylesMarkdown = true
+    /// The one-line bar under the editor with cursor position, selection and syntax.
+    var showsStatusBar = true
 
     var backgroundColor: NSColor {
         NSColor(calibratedWhite: CGFloat(1 - backgroundBlackLevel), alpha: CGFloat(opacity))
@@ -38,6 +40,9 @@ struct EditorPreferences: Equatable {
         if defaults.object(forKey: "stylesMarkdown") != nil {
             stylesMarkdown = defaults.bool(forKey: "stylesMarkdown")
         }
+        if defaults.object(forKey: "showsStatusBar") != nil {
+            showsStatusBar = defaults.bool(forKey: "showsStatusBar")
+        }
     }
     func save(to defaults: UserDefaults) {
         defaults.set(opacity, forKey: "opacity")
@@ -47,6 +52,7 @@ struct EditorPreferences: Equatable {
         defaults.set(fontFamily, forKey: "fontFamily")
         defaults.set(showsLineNumbers, forKey: "showsLineNumbers")
         defaults.set(stylesMarkdown, forKey: "stylesMarkdown")
+        defaults.set(showsStatusBar, forKey: "showsStatusBar")
     }
 }
 
