@@ -18,8 +18,14 @@ final class SyntaxHighlighter {
     private var palette: [SyntaxKind: NSColor] = [:]
     private(set) var language: NoteLanguage = .plain
     /// A manually chosen format; nil follows automatic detection.
-    var override: NoteLanguage? { didSet { if override != oldValue { refresh() } } }
-    private(set) var isHighlighting = false
+    var override: NoteLanguage? { didSet { if override != oldValue { refresh(settled: true) } } }
+    private var analyzing = false
+    /// Detection disagreed with the current format after a small edit; it switches once typing pauses.
+    private var settle: DispatchWorkItem?
+    /// True while an edit is analyzed or a detected format change waits for typing to pause.
+    var isHighlighting: Bool { analyzing || settle != nil }
+    /// The text the current colors were computed from, to tell typing apart from pastes and replacements.
+    private var analyzed = ""
     /// Called on the main thread after analysis, so the status bar can show the detected format.
     var onAnalyzed: (() -> Void)?
     /// Fonts, spacing and code backgrounds for formats that describe typography.
@@ -38,20 +44,36 @@ final class SyntaxHighlighter {
         work?.cancel()
         cancellation?.cancel()
     }
-    func refresh() {
+    /// Pass `settled` to accept whatever detection finds; otherwise a small edit keeps the current format.
+    func refresh(settled: Bool = false) {
         work?.cancel()
         cancellation?.cancel()
+        settle?.cancel()
+        settle = nil
         revision += 1
         guard let editor else { return }
         index = SyntaxSpanIndex()
         // TextKit adjusts existing temporary ranges while typing. Keep those colors
         // until the replacement result is ready, avoiding a flash on every keystroke.
-        isHighlighting = true
+        analyzing = true
         let version = revision, snapshot = editor.string, forced = override, token = FindCancellation()
+        let current = language, previous = analyzed
         cancellation = token
         let task = DispatchWorkItem { [weak self] in
             guard !token.isCancelled else { return }
-            let result = SyntaxEngine.analyze(snapshot, language: forced, cancelled: { token.isCancelled })
+            // Half-typed code often stops looking like its format (JSON with a missing comma reads
+            // as JavaScript or plain text). Keep tokenizing with the current format until typing pauses.
+            var chosen = forced, deferred = false
+            if forced == nil {
+                let detected = SyntaxEngine.detectLanguage(snapshot, cancelled: { token.isCancelled })
+                guard !token.isCancelled else { return }
+                if !settled, current != .plain, detected != current, !snapshot.isEmpty,
+                   Self.isSmallEdit(from: previous, to: snapshot) {
+                    deferred = true
+                }
+                chosen = deferred ? current : detected
+            }
+            let result = SyntaxEngine.analyze(snapshot, language: chosen, cancelled: { token.isCancelled })
             guard !token.isCancelled else { return }
             let index = SyntaxSpanIndex(result.spans)
             guard !token.isCancelled else { return }
@@ -59,9 +81,18 @@ final class SyntaxHighlighter {
                 guard let self, self.revision == version else { return }
                 self.language = result.language
                 self.index = index
-                self.isHighlighting = false
+                self.analyzed = snapshot
+                self.analyzing = false
                 self.work = nil
                 self.cancellation = nil
+                if deferred {
+                    let confirm = DispatchWorkItem { [weak self] in
+                        guard let self, self.revision == version else { return }
+                        self.refresh(settled: true)
+                    }
+                    self.settle = confirm
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay, execute: confirm)
+                }
                 self.styler.apply(result.styles)
                 self.paint(force: true)
                 self.onAnalyzed?()
@@ -70,18 +101,35 @@ final class SyntaxHighlighter {
         work = task
         Self.queue.asyncAfter(deadline: .now() + 0.12, execute: task)
     }
+    /// How long typing must pause before a different detected format replaces the current one.
+    static let settleDelay: TimeInterval = 0.8
+    /// Edits up to this many UTF-16 units on either side count as typing; larger ones (pastes,
+    /// replacing the whole note) switch format at once.
+    static let typingEditLimit = 32
+    private static func isSmallEdit(from old: String, to new: String) -> Bool {
+        let a = Array(old.utf16), b = Array(new.utf16)
+        let shorter = min(a.count, b.count)
+        var prefix = 0
+        while prefix < shorter && a[prefix] == b[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < shorter - prefix && a[a.count - 1 - suffix] == b[b.count - 1 - suffix] { suffix += 1 }
+        return a.count - prefix - suffix <= typingEditLimit && b.count - prefix - suffix <= typingEditLimit
+    }
     /// Analyzes on the main thread, for a newly opened small note that should appear fully styled.
     func analyzeNow() {
         work?.cancel()
         cancellation?.cancel()
+        settle?.cancel()
         work = nil
         cancellation = nil
+        settle = nil
         revision += 1
         guard let editor else { return }
         let result = SyntaxEngine.analyze(editor.string, language: override)
         language = result.language
         index = SyntaxSpanIndex(result.spans)
-        isHighlighting = false
+        analyzed = editor.string
+        analyzing = false
         styler.apply(result.styles)
         paint(force: true)
         onAnalyzed?()
@@ -105,7 +153,7 @@ final class SyntaxHighlighter {
     /// Colors the visible text plus one screen either side. Unless forced, scrolling within
     /// the painted margin costs nothing. While an edit is analyzed the old colors stay put.
     func paint(force: Bool = false) {
-        guard force || !isHighlighting, let editor, let manager = editor.layoutManager,
+        guard force || !analyzing, let editor, let manager = editor.layoutManager,
               let container = editor.textContainer, let length = editor.textStorage?.length else { return }
         let origin = editor.textContainerOrigin
         func characters(in rect: NSRect) -> NSRange {

@@ -103,8 +103,8 @@ enum SyntaxEngine {
         return cancelled() ? plain : SyntaxResult(language: chosen.language, spans: tokens.spans, styles: tokens.styles)
     }
 
-    static func detectLanguage(_ text: String) -> NoteLanguage {
-        detect(text, using: definitions, cancelled: { false })?.language ?? .plain
+    static func detectLanguage(_ text: String, cancelled: @escaping () -> Bool = { false }) -> NoteLanguage {
+        detect(text, using: definitions, cancelled: cancelled)?.language ?? .plain
     }
 
     /// JavaScript notes pick js, jsx, ts or tsx from their contents.

@@ -1348,6 +1348,17 @@ extension AppDelegate {
                 let valueColor = jsonManager.temporaryAttribute(.foregroundColor, atCharacterIndex: valueOffset, effectiveRange: nil) as? NSColor
                 try check(jsonPane.syntax.language == .json && keyColor != nil && valueColor != nil && keyColor != valueColor,
                     "opened JSON colors keys and string values differently")
+                // Half-typed JSON stops parsing; it keeps its format until typing pauses.
+                jsonPane.textView.insertText(" \"x\"", replacementRange: NSRange(location: (jsonText as NSString).length - 1, length: 0))
+                try await Task.sleep(nanoseconds: 450_000_000)
+                try check(jsonPane.syntax.language == .json && jsonPane.syntax.isHighlighting
+                    && jsonManager.temporaryAttribute(.foregroundColor, atCharacterIndex: 2, effectiveRange: nil) as? NSColor == keyColor,
+                    "a typing edit that breaks detection keeps the current format and colors")
+                try await waitForSyntax(jsonPane)
+                try check(jsonPane.syntax.language != .json, "detection applies its new format once typing pauses")
+                jsonPane.textView.undoManager?.undo()
+                try await waitForSyntax(jsonPane)
+                try check(jsonPane.textView.string == jsonText && jsonPane.syntax.language == .json, "undoing the edit returns to JSON")
                 jsonPane.textView.insertText("43", replacementRange: (jsonText as NSString).range(of: "42"))
                 try await waitForSyntax(jsonPane)
                 try flush()
