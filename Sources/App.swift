@@ -746,6 +746,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
              String(Character(UnicodeScalar(NSUpArrowFunctionKey)!)), [.option, .shift])
         item(edit, "Duplicate Line Down", #selector(EditorTextView.duplicateLineDown(_:)),
              String(Character(UnicodeScalar(NSDownArrowFunctionKey)!)), [.option, .shift])
+        item(edit, "Move Line Up", #selector(EditorTextView.swapLineUp(_:)),
+             String(Character(UnicodeScalar(NSUpArrowFunctionKey)!)), [.option])
+        item(edit, "Move Line Down", #selector(EditorTextView.swapLineDown(_:)),
+             String(Character(UnicodeScalar(NSDownArrowFunctionKey)!)), [.option])
         edit.addItem(.separator())
         item(edit, "Find and Replace…", #selector(showFind), "f", target: self)
         item(edit, "Replace…", #selector(showReplace), "f", [.command, .option], target: self)

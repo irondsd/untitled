@@ -118,9 +118,77 @@ final class EditorTextView: NSTextView {
     @objc func duplicateLineUp(_ sender: Any?) { duplicateLines(down: false) }
     @objc func duplicateLineDown(_ sender: Any?) { duplicateLines(down: true) }
 
+    @objc func swapLineUp(_ sender: Any?) { swapLines(down: false) }
+    @objc func swapLineDown(_ sender: Any?) { swapLines(down: true) }
+
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == #selector(duplicateLineUp(_:)) || item.action == #selector(duplicateLineDown(_:)) { return isEditable }
+        if [#selector(duplicateLineUp(_:)), #selector(duplicateLineDown(_:)), #selector(swapLineUp(_:)), #selector(swapLineDown(_:))]
+            .contains(item.action) { return isEditable }
         return super.validateUserInterfaceItem(item)
+    }
+
+    /// Moves the logical lines touched by each selection past the line above or below them,
+    /// as one undoable edit; the selections move with their lines. Every block must be able to
+    /// move, so nothing happens at the top or bottom of the note.
+    private func swapLines(down: Bool) {
+        guard isEditable, let storage = textStorage else { return }
+        let text = storage.string as NSString
+        let selections = editingSelectedRanges.map(\.rangeValue)
+        // Lines touched by each selection; a selection ending right after a newline stops there.
+        var blocks: [NSRange] = []
+        for selection in selections.sorted(by: { $0.location < $1.location }) {
+            var span = selection
+            if span.length > 0, text.character(at: NSMaxRange(span) - 1) == 0x0A { span.length -= 1 }
+            let lines = text.lineRange(for: span)
+            if let last = blocks.last, NSMaxRange(last) >= lines.location { blocks[blocks.count - 1] = NSUnionRange(last, lines) }
+            else { blocks.append(lines) }
+        }
+        guard let first = blocks.first, let last = blocks.last else { return }
+        // The last line has no line break, so nothing lies below it, even when it is empty.
+        func endsWithBreak(_ range: NSRange) -> Bool {
+            guard range.length > 0 else { return false }
+            var end = 0, contentsEnd = 0
+            text.getLineStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: NSMaxRange(range) - 1, length: 0))
+            return contentsEnd < end
+        }
+        if down ? !endsWithBreak(last) : first.location == 0 { NSSound.beep(); return }
+        // Pair each block with its neighbor in document order: (upper, lower, shift for the block).
+        var pairs: [(upper: NSRange, lower: NSRange)] = []
+        for block in blocks {
+            let neighbor = text.lineRange(for: NSRange(location: down ? NSMaxRange(block) : block.location - 1, length: 0))
+            pairs.append(down ? (block, neighbor) : (neighbor, block))
+        }
+        let span = NSRange(location: pairs[0].upper.location, length: NSMaxRange(pairs[pairs.count - 1].lower) - pairs[0].upper.location)
+        let replacement = NSMutableString(string: text.substring(with: span))
+        var shifts: [(block: NSRange, by: Int)] = []
+        func split(_ range: NSRange) -> (contents: String, ending: String) {
+            var contentsEnd = range.location
+            if range.length > 0 { text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: NSMaxRange(range) - 1, length: 0)) }
+            return (text.substring(with: NSRange(location: range.location, length: contentsEnd - range.location)),
+                    text.substring(with: NSRange(location: contentsEnd, length: NSMaxRange(range) - contentsEnd)))
+        }
+        // Each swap keeps its total length, so the pairs can be replaced in any order. The upper
+        // line break stays between them, so a last line without one stays last.
+        for (upper, lower) in pairs {
+            let a = split(upper), b = split(lower)
+            let swapped = b.contents + a.ending + a.contents + b.ending
+            replacement.replaceCharacters(in: NSRange(location: upper.location - span.location, length: NSUnionRange(upper, lower).length), with: swapped)
+            if down { shifts.append((upper, (b.contents as NSString).length + (a.ending as NSString).length)) }
+            else { shifts.append((lower, -upper.length)) }
+        }
+        breakUndoCoalescing()
+        guard shouldChangeText(in: span, replacementString: replacement as String) else { return }
+        storage.replaceCharacters(in: span, with: replacement as String)
+        didChangeText()
+        undoManager?.setActionName(down ? "Move Line Down" : "Move Line Up")
+        breakUndoCoalescing()
+        let moved = selections.map { range -> NSRange in
+            // Blocks never touch, so a selection belongs to the block whose span holds its start.
+            let by = shifts.first { $0.block.location <= range.location && range.location <= NSMaxRange($0.block) }?.by ?? 0
+            return NSRange(location: range.location + by, length: range.length)
+        }
+        setEditingSelectedRanges(moved.map { NSValue(range: $0) })
+        if let target = down ? moved.last : moved.first { scrollRangeToVisible(target) }
     }
 
     /// Copies the logical lines touched by the selection above or below them. Going down, the

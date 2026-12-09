@@ -268,7 +268,7 @@ extension AppDelegate {
                     && settingsController?.tabs.tabStyle == .toolbar, "Settings has native Settings and Hotkeys tabs")
                 let hotkeys = Hotkey.list(from: NSApp.mainMenu)
                 for expected in [Hotkey(title: "Settings", keys: "⌘,"), Hotkey(title: "Reopen Closed Tab", keys: "⇧⌘T"),
-                                 Hotkey(title: "Duplicate Line Down", keys: "⌥⇧↓"), Hotkey(title: "Next Tab", keys: "⌃⇥"),
+                                 Hotkey(title: "Duplicate Line Down", keys: "⌥⇧↓"), Hotkey(title: "Move Line Up", keys: "⌥↑"), Hotkey(title: "Next Tab", keys: "⌃⇥"),
                                  Hotkey(title: "Select Tab by Position", keys: "⌘1…9"), Hotkey(title: "Decrease Text Size", keys: "⌘−")] {
                     try check(hotkeys.contains(expected), "Hotkeys lists \(expected.title) as \(expected.keys)")
                 }
@@ -450,6 +450,57 @@ extension AppDelegate {
                 try check(duplicateView.string == duplicateFixture, "undo restores the original lines")
                 while duplicateView.undoManager?.canRedo == true { duplicateView.undoManager?.redo() }
                 try check(duplicateView.string == fourLines + "\n" + fourLines, "redo reapplies line duplication")
+                // Option-arrows move lines past their neighbor, with the selection.
+                @MainActor func moveLine(_ title: String, _ arrow: Int) async throws {
+                    let item = editMenu.items.first { $0.title == title }!
+                    try check(item.keyEquivalent == String(Character(UnicodeScalar(arrow)!)) && item.keyEquivalentModifierMask == [.option]
+                        && item.target == nil && duplicateView.validateUserInterfaceItem(item), "\(title) is bound to Option-arrow")
+                    try check(NSApp.sendAction(item.action!, to: duplicateView, from: item), "\(title) dispatches to the editor")
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                let moveEditor = duplicateView as! EditorTextView
+                @MainActor func replaceAll(_ text: String) {
+                    duplicateView.setSelectedRange(NSRange(location: 0, length: (duplicateView.string as NSString).length))
+                    duplicateView.insertText(text, replacementRange: duplicateView.selectedRange())
+                }
+                replaceAll("a\nb\nc")
+                duplicateView.setSelectedRange(NSRange(location: 2, length: 0))
+                try await moveLine("Move Line Up", NSUpArrowFunctionKey)
+                try check(duplicateView.string == "b\na\nc" && duplicateView.selectedRange() == NSRange(location: 0, length: 0),
+                    "Option-Up swaps a line with the one above and keeps the caret on it")
+                try await moveLine("Move Line Up", NSUpArrowFunctionKey)
+                try check(duplicateView.string == "b\na\nc", "Option-Up on the first line changes nothing")
+                duplicateView.setSelectedRange(NSRange(location: 4, length: 1))
+                try await moveLine("Move Line Up", NSUpArrowFunctionKey)
+                try check(duplicateView.string == "b\nc\na" && duplicateView.selectedRange() == NSRange(location: 2, length: 1),
+                    "the last line moves up without gaining or losing a line break")
+                try await moveLine("Move Line Down", NSDownArrowFunctionKey)
+                try check(duplicateView.string == "b\na\nc" && duplicateView.selectedRange() == NSRange(location: 4, length: 1),
+                    "Option-Down moves a line below the last line")
+                try await moveLine("Move Line Down", NSDownArrowFunctionKey)
+                try check(duplicateView.string == "b\na\nc", "Option-Down on the last line changes nothing")
+                replaceAll("1\n2\n3\n4\n")
+                duplicateView.undoManager?.removeAllActions()
+                moveEditor.setEditingSelectedRanges([NSValue(range: NSRange(location: 0, length: 0)), NSValue(range: NSRange(location: 4, length: 1))])
+                try await moveLine("Move Line Down", NSDownArrowFunctionKey)
+                try check(duplicateView.string == "2\n1\n4\n3\n"
+                    && moveEditor.editingSelectedRanges.map(\.rangeValue) == [NSRange(location: 2, length: 0), NSRange(location: 6, length: 1)],
+                    "each cursor moves its own line")
+                try check(duplicateView.undoManager?.undoActionName == "Move Line Down", "moving lines is named for undo")
+                duplicateView.undoManager?.undo()
+                try check(duplicateView.string == "1\n2\n3\n4\n", "one undo restores every moved line")
+                duplicateView.setSelectedRange(NSRange(location: 0, length: 3))
+                try await moveLine("Move Line Down", NSDownArrowFunctionKey)
+                try check(duplicateView.string == "3\n1\n2\n4\n" && duplicateView.selectedRange() == NSRange(location: 2, length: 3),
+                    "a multi-line selection moves as a block")
+                replaceAll("a\n")
+                duplicateView.setSelectedRange(NSRange(location: 2, length: 0))
+                try await moveLine("Move Line Up", NSUpArrowFunctionKey)
+                try check(duplicateView.string == "\na" && duplicateView.selectedRange() == NSRange(location: 0, length: 0),
+                    "an empty last line moves up")
+                replaceAll("")
+                try await moveLine("Move Line Down", NSDownArrowFunctionKey)
+                try check(duplicateView.string.isEmpty, "moving a line in an empty note changes nothing")
                 newTab(nil)
                 let occurrenceID = currentID!
                 let occurrencePane = editors[occurrenceID]!

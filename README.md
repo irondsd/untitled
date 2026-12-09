@@ -85,6 +85,7 @@ The editor opens UTF-8 and UTF-16 text regardless of extension. Finder registrat
 | ⇧⌘D                      | Select all occurrences of selected text / word under caret                                                     |
 | ⌘-click / ⌘-drag         | Add or remove a cursor / add a selection                                                                       |
 | ⇧⌥↑ / ⇧⌥↓                | Duplicate the current line (or selected lines) above / below                                                   |
+| ⌥↑ / ⌥↓                  | Move the current line (or selected lines, or each cursor's line) up / down                                     |
 | ⌥⌘F                      | Focus replacement field                                                                                        |
 | Return / ⇧Return in Find | Find next / previous (wraps)                                                                                   |
 | Return in Replace        | Replace selected match, then find next; All replaces every match                                               |
