@@ -645,7 +645,103 @@ extension AppDelegate {
                     (multiView as! EditorTextView).setEditingSelectedRanges([NSValue(range: NSRange(location: 0, length: 1)), NSValue(range: NSRange(location: 1, length: 1))])
                     multiView.paste(nil)
                     try await waitForOccurrences()
-                    try check(multiView.string == "p\nqp\nq", "paste inserts multiline text into every selection")
+                    try check(multiView.string == "pq", "paste spreads one line per selection when the counts match")
+                    let editor = multiView as! EditorTextView
+                    try check(editor.editingSelectedRanges.map(\.rangeValue.location) == [1, 2], "spread paste leaves a caret after each line")
+                    clipboard.clearContents()
+                    clipboard.setString("x\ny\nz", forType: .string)
+                    editor.setEditingSelectedRanges([NSValue(range: NSRange(location: 0, length: 1)), NSValue(range: NSRange(location: 1, length: 1))])
+                    multiView.paste(nil)
+                    try await waitForOccurrences()
+                    try check(multiView.string == "x\ny\nzx\ny\nz", "paste inserts all text into every selection when line counts differ")
+                    try check(EditorTextView.distributedPaste("a\nb\n", pieces: nil, count: 2) == ["a", "b"]
+                              && EditorTextView.distributedPaste("a\r\nb\r\n", pieces: nil, count: 2) == ["a", "b"]
+                              && EditorTextView.distributedPaste("a\nb", pieces: nil, count: 1) == nil
+                              && EditorTextView.distributedPaste("a b", pieces: nil, count: 2) == nil,
+                        "line spreading ignores one trailing line break and needs a matching count")
+                    // Command-click adds carets; typing reaches each one.
+                    multiView.setSelectedRange(NSRange(location: 0, length: (multiView.string as NSString).length))
+                    multiView.insertText("one\ntwo\nthree", replacementRange: multiView.selectedRange())
+                    multiView.setSelectedRange(NSRange(location: 3, length: 0))
+                    editor.commandClickCaret(at: 7)
+                    editor.commandClickCaret(at: 13)
+                    try check(editor.editingSelectedRanges.map(\.rangeValue.location) == [3, 7, 13], "Command-click adds a caret at each click")
+                    editor.commandClickCaret(at: 7)
+                    try check(editor.editingSelectedRanges.map(\.rangeValue.location) == [3, 13], "Command-click on a caret removes it")
+                    editor.commandClickCaret(at: 7)
+                    multiView.insertText(";", replacementRange: NSRange(location: NSNotFound, length: 0))
+                    try await waitForOccurrences()
+                    try check(multiView.string == "one;\ntwo;\nthree;", "typing inserts at every Command-clicked caret")
+                    editor.commandClickCaret(at: 4)
+                    try check(editor.editingSelectedRanges.count == 2, "Command-click removes a caret only while others remain")
+                    try check(EditorTextView.normalizedSelections([NSRange(location: 5, length: 0), NSRange(location: 2, length: 3), NSRange(location: 5, length: 0)])
+                              == [NSRange(location: 2, length: 3)], "a caret at the edge of a selection merges into it")
+                    // A multiple-selection copy keeps each selection's text for a later paste.
+                    editor.setEditingSelectedRanges([NSValue(range: NSRange(location: 0, length: 3)), NSValue(range: NSRange(location: 5, length: 3))])
+                    multiView.copy(nil)
+                    try check(clipboard.string(forType: .string) == "one\ntwo", "multiple-selection copy joins selections with line breaks")
+                    editor.setEditingSelectedRanges([NSValue(range: NSRange(location: 4, length: 0)), NSValue(range: NSRange(location: 9, length: 0))])
+                    multiView.paste(nil)
+                    try await waitForOccurrences()
+                    try check(multiView.string == "one;one\ntwo;two\nthree;", "copied selections paste one per caret")
+                    clipboard.clearContents()
+                    clipboard.setString("one\ntwo", forType: .string)
+                    try check(EditorTextView.distributedPaste("a\nb", pieces: ["x", "y"], count: 2) == ["a", "b"],
+                        "stale selection pieces never override different clipboard text")
+                }
+                // Arrow-key commands move every caret; Shift variants extend each selection.
+                do {
+                    let editor = multiView as! EditorTextView
+                    @MainActor func carets() -> [NSRange] { editor.editingSelectedRanges.map(\.rangeValue) }
+                    func at(_ locations: [Int]) -> [NSRange] { locations.map { NSRange(location: $0, length: 0) } }
+                    multiView.setSelectedRange(NSRange(location: 0, length: (multiView.string as NSString).length))
+                    multiView.insertText("abc\nde\nfghi", replacementRange: multiView.selectedRange())
+                    editor.setEditingSelectedRanges(at([1, 5, 8]).map { NSValue(range: $0) })
+                    editor.doCommand(by: #selector(NSResponder.moveToRightEndOfLine(_:)))
+                    try check(carets() == at([3, 6, 11]), "Command-Right moves every caret to the end of its line")
+                    editor.doCommand(by: #selector(NSResponder.moveToLeftEndOfLine(_:)))
+                    try check(carets() == at([0, 4, 7]), "Command-Left moves every caret to the start of its line")
+                    editor.doCommand(by: #selector(NSResponder.moveRight(_:)))
+                    try check(carets() == at([1, 5, 8]), "Right moves every caret")
+                    editor.doCommand(by: #selector(NSResponder.moveWordRightAndModifySelection(_:)))
+                    try check(carets() == [NSRange(location: 1, length: 2), NSRange(location: 5, length: 1), NSRange(location: 8, length: 3)],
+                        "Shift-Option-Right extends every selection to the word end")
+                    editor.doCommand(by: #selector(NSResponder.moveLeftAndModifySelection(_:)))
+                    try check(carets() == [NSRange(location: 1, length: 1), NSRange(location: 5, length: 0), NSRange(location: 8, length: 2)],
+                        "Shift-Left shrinks each selection from its moving end")
+                    editor.doCommand(by: #selector(NSResponder.moveLeftAndModifySelection(_:)))
+                    editor.doCommand(by: #selector(NSResponder.moveLeftAndModifySelection(_:)))
+                    try check(carets() == [NSRange(location: 0, length: 1), NSRange(location: 3, length: 2), NSRange(location: 8, length: 0)],
+                        "Shift-Left keeps extending past the anchor")
+                    multiView.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+                    try await waitForOccurrences()
+                    try check(multiView.string == "XbcXe\nfXghi", "typing after moving carets reaches each of them")
+                    editor.setEditingSelectedRanges(at([1, 5, 8]).map { NSValue(range: $0) })
+                    editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+                    try check(carets().count == 2, "carets that move onto the same position merge")
+                    editor.setEditingSelectedRanges(at([1, 5]).map { NSValue(range: $0) })
+                    editor.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+                    try check(carets() == at([0]), "moving to the start of the note leaves one caret")
+                    editor.setEditingSelectedRanges(at([1, 5]).map { NSValue(range: $0) })
+                    editor.doCommand(by: #selector(NSResponder.pageDown(_:)))
+                    try check(carets().count == 1, "Page Down keeps one caret")
+                    // Extra carets are native indicators, matching AppKit's caret. AppKit shows carets only in
+                    // the key window, so these run when the test window is key (activating breaks later checks).
+                    window.makeKeyAndOrderFront(nil)
+                    window.makeFirstResponder(multiView)
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                    editor.setEditingSelectedRanges(at([1, 5, 8]).map { NSValue(range: $0) })
+                    multiView.displayIfNeeded()
+                    if window.isKeyWindow, let native = editor.nativeCaretView {
+                        let frames = editor.extraCaretFrames
+                        try check(frames.count == 2 && frames.allSatisfy { $0.width == native.frame.width },
+                            "extra carets are native indicators as wide as AppKit's caret")
+                        try check(editor.caretFrame(at: 1) == native.frame, "caret placement matches AppKit's own caret")
+                        try check(frames == [5, 8].compactMap { editor.caretFrame(at: $0) }, "extra carets sit on their lines at full line height")
+                    }
+                    editor.setEditingSelectedRanges([NSValue(range: NSRange(location: 1, length: 0))])
+                    multiView.displayIfNeeded()
+                    try check(editor.extraCaretFrames.isEmpty, "extra carets disappear with a single selection")
                 }
                 try check(multiPane.lineNumbers.lines.starts == LogicalLines(multiView.string).starts,
                     "multi-selection edits preserve the incremental line index")

@@ -28,7 +28,9 @@ struct Hotkey: Equatable {
             rows += section
         }
         rows.append(.section("Editor"))
-        rows += [Hotkey(title: "Reduce Multiple Selections to One", keys: "Esc"),
+        rows += [Hotkey(title: "Add or Remove Cursor", keys: "⌘ Click"),
+                 Hotkey(title: "Add Selection", keys: "⌘ Drag"),
+                 Hotkey(title: "Reduce Multiple Selections to One", keys: "Esc"),
                  Hotkey(title: "Open Markdown Link", keys: "⌘ Click")]
         rows.append(.section("Find Panel"))
         rows += [Hotkey(title: "Find Next / Previous", keys: "↩ / ⇧↩"),
