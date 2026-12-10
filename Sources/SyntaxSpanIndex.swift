@@ -34,6 +34,26 @@ struct SyntaxSpanIndex {
         self.reach = reach
     }
 
+    /// Spans already ordered by location, with their override `order` (empty when none overlap).
+    init(sorted: [SyntaxSpan], order: [Int]) {
+        var reach: [Int] = [], end = 0, overlapping = false
+        for span in sorted {
+            if span.range.location < end { overlapping = true; break }
+            end = NSMaxRange(span.range)
+        }
+        if overlapping {
+            reach.reserveCapacity(sorted.count)
+            end = 0
+            for span in sorted { end = max(end, NSMaxRange(span.range)); reach.append(end) }
+        }
+        spans = sorted
+        self.order = overlapping ? (order.isEmpty ? Array(sorted.indices) : order) : []
+        self.reach = reach
+    }
+    /// For `mapped(through:old:new:)`: spans by location and their override order.
+    var storedSpans: [SyntaxSpan] { spans }
+    var storedOrder: [Int] { order }
+
     /// Spans clipped to `range`, in their original override order.
     func spans(in range: NSRange) -> [SyntaxSpan] {
         let upper = NSMaxRange(range)

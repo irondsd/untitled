@@ -887,6 +887,107 @@ do {
     try check(ranges(large.spans(in: NSRange(location: 150_002, length: 10)))
         == [NSRange(location: 150_002, length: 2), NSRange(location: 150_005, length: 3), NSRange(location: 150_010, length: 2)],
         "span index finds a window deep in a large note")
+    // Edits carry existing colors onto the new text before it is analyzed again.
+    func applying(_ edits: [SyntaxEdit], to old: String, from new: String) -> String {
+        let result = NSMutableString(string: old), source = new as NSString
+        for edit in edits.reversed() { result.replaceCharacters(in: edit.old, with: source.substring(with: edit.new)) }
+        return result as String
+    }
+    var diffSeed: UInt64 = 0x9E3779B97F4A7C15
+    func diffRandom(_ limit: Int) -> Int {
+        diffSeed = diffSeed &* 6364136223846793005 &+ 1442695040888963407
+        return Int((diffSeed >> 33) % UInt64(limit))
+    }
+    var diffsHold = true
+    for _ in 0..<300 {
+        let alphabet = Array("ab:\n 🧩\"")
+        let old = String((0..<diffRandom(40)).map { _ in alphabet[diffRandom(alphabet.count)] })
+        var new = old
+        for _ in 0..<diffRandom(6) {
+            let units = Array(new.unicodeScalars)
+            let at = diffRandom(units.count + 1), drop = min(diffRandom(4), units.count - at)
+            let insert = String((0..<diffRandom(4)).map { _ in alphabet[diffRandom(alphabet.count)] })
+            new = String(String.UnicodeScalarView(units[..<at])) + insert + String(String.UnicodeScalarView(units[(at + drop)...]))
+        }
+        let edits = SyntaxDiff.edits(from: old, to: new)
+        let ordered = zip(edits, edits.dropFirst()).allSatisfy { NSMaxRange($0.old) < $1.old.location && NSMaxRange($0.new) < $1.new.location }
+        if applying(edits, to: old, from: new) != new || !ordered || edits.contains(where: { $0.old.length == 0 && $0.new.length == 0 }) {
+            diffsHold = false
+        }
+    }
+    try check(diffsHold, "character diffs reproduce the new text with ordered, separated edits")
+    try check(SyntaxDiff.edits(from: "same", to: "same", limit: 0) == [], "identical text has no edits")
+    try check(SyntaxDiff.edits(from: String(repeating: "a", count: 200), to: String(repeating: "b", count: 200), limit: 64) == nil,
+        "diffs past their limit report nil")
+    try check(SyntaxDiff.edits(from: String(repeating: "a", count: 200), to: String(repeating: "b", count: 200))
+        == [SyntaxEdit(old: NSRange(location: 0, length: 200), new: NSRange(location: 0, length: 200))],
+        "an oversized diff falls back to one edit between the common prefix and suffix")
+    let caretOld = "- role: deploy\n  kubernetes_namespace: \"{{ ns }}\"\n- role: deploy\n  kubernetes_namespace: \"{{ ns }}\"\n"
+    let caretNew = caretOld.replacingOccurrences(of: "kubernetes_namespace", with: "kubernetes_namespaces")
+    try check(SyntaxDiff.edits(from: caretOld, to: caretNew).map(\.new.length) == [1, 1],
+        "typing at two carets yields two one-character insertions, not one large replacement")
+    // Every syntax: characters an edit does not touch keep the color they had.
+    func kind(_ index: SyntaxSpanIndex, _ at: Int) -> SyntaxKind? { index.spans(in: NSRange(location: at, length: 1)).last?.kind }
+    let mappingFixtures: [(NoteLanguage, String)] = [
+        (.yaml, caretOld + "  tags: [apps, ongrid]\n  vars:\n    deployment_name: ongrid\n"),
+        (.json, "{\"name\": \"api\", \"count\": 42, \"enabled\": true, \"tags\": [\"a\", \"b\"]}"),
+        (.javascript, "const name = 'api';\nfunction run(count: number) { return `n ${count}`; } // done\n"),
+        (.markdown, "# Title\n\nSome **bold** and `code` text.\n\n- item one\n- item two\n"),
+        (.html, "<div class=\"box\"><script>const a = 1;</script><p>Hello</p></div>\n"),
+        (.xml, "<?xml version=\"1.0\"?>\n<root a=\"1\"><item>text</item></root>\n"),
+        (.css, ".box { color: red; margin: 0 4px; }\n/* note */\n#id:hover { display: none; }\n"),
+        (.bash, "#!/bin/bash\nset -e\nif [[ -f \"$file\" ]]; then\n  echo \"ok\" 2>&1\nfi\n"),
+        (.csv, "name,city,count\nAda,Paris,12\nGrace,London,7\n"),
+        (.tsv, "name\tcity\tcount\nAda\tParis\t12\nGrace\tLondon\t7\n"),
+    ]
+    for (language, source) in mappingFixtures {
+        let before = SyntaxSpanIndex(SyntaxEngine.analyze(source, language: language).spans)
+        let text = source as NSString
+        // Insert a character after every line's third character: a many-caret edit across the note.
+        var after = "", insertedAt: [Int] = [], oldOf: [Int: Int] = [:]
+        var position = 0
+        for (offset, line) in source.components(separatedBy: "\n").enumerated() {
+            if offset > 0 { after += "\n"; oldOf[(after as NSString).length - 1] = position; position += 1 }
+            let units = line as NSString
+            for i in 0..<units.length {
+                if i == min(3, units.length) - 1 || (units.length < 3 && i == units.length - 1) {
+                    oldOf[(after as NSString).length] = position + i
+                    after += units.substring(with: NSRange(location: i, length: 1))
+                    insertedAt.append((after as NSString).length)
+                    after += "ж"
+                    continue
+                }
+                oldOf[(after as NSString).length] = position + i
+                after += units.substring(with: NSRange(location: i, length: 1))
+            }
+            position += units.length
+        }
+        let edits = SyntaxDiff.edits(from: source, to: after)
+        let mapped = before.mapped(through: edits, old: text, new: after as NSString)
+        let kept = oldOf.allSatisfy { new, old in kind(mapped, new) == kind(before, old) }
+        try check(edits.count == insertedAt.count && kept, "\(language) colors survive a many-caret edit on untouched characters")
+        let removed = (after as NSString).replacingOccurrences(of: "ж", with: "")
+        let back = mapped.mapped(through: SyntaxDiff.edits(from: after, to: removed), old: after as NSString, new: removed as NSString)
+        try check((0..<text.length).allSatisfy { kind(back, $0) == kind(before, $0) }, "\(language) colors survive deleting at many carets")
+    }
+    let wordIndex = SyntaxSpanIndex([span(0, 4, .key), span(6, 5, .string)])
+    let wordOld = "name: 'api'" as NSString, wordNew = "names: 'api'" as NSString
+    let wordMapped = wordIndex.mapped(through: SyntaxDiff.edits(from: wordOld as String, to: wordNew as String), old: wordOld, new: wordNew)
+    try check(ranges(wordMapped.spans(in: NSRange(location: 0, length: wordNew.length)))
+        == [NSRange(location: 0, length: 5), NSRange(location: 7, length: 5)], "a word typed onto a token's edge takes its color")
+    let quoteNew = "name: 'api'x" as NSString
+    let quoteMapped = wordIndex.mapped(through: SyntaxDiff.edits(from: wordOld as String, to: quoteNew as String), old: wordOld, new: quoteNew)
+    try check(kind(quoteMapped, 11) == nil, "text typed after a closing quote does not join the string")
+    let replaced = "name: 'xyz'" as NSString
+    let replacedMapped = wordIndex.mapped(through: SyntaxDiff.edits(from: wordOld as String, to: replaced as String), old: wordOld, new: replaced)
+    try check(kind(replacedMapped, 7) == .string && kind(replacedMapped, 0) == .key, "replaced text inside a token keeps the token's color")
+    try check(SyntaxHighlighterRules.isTypingEdit(from: caretOld, to: caretNew), "typing at many carets counts as typing")
+    try check(SyntaxHighlighterRules.isTypingEdit(from: caretOld, to: caretOld.replacingOccurrences(of: "kubernetes_namespace", with: "k")),
+        "typing over a multi-selection counts as typing")
+    try check(!SyntaxHighlighterRules.isTypingEdit(from: "const enabled = true;\nconsole.log(enabled);\n", to: "name: api\nenabled: true"),
+        "replacing the note does not count as typing")
+    try check(!SyntaxHighlighterRules.isTypingEdit(from: "{}", to: "{\"a\": 1, \"b\": [1, 2, 3], \"c\": \"a long pasted value\"}"),
+        "a paste longer than typing switches format at once")
     let writable = root.appendingPathComponent("external.txt")
     try ExternalFileWriter.write("saved\n", to: writable)
     try check(try String(contentsOf: writable, encoding: .utf8) == "saved\n", "external writes to writable files need no administrator")

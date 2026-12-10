@@ -12,6 +12,8 @@ final class SyntaxHighlighter {
     private var revision = 0
     private var brightness = 0.93
     private var index = SyntaxSpanIndex()
+    /// The text `index` positions refer to. Edits carry the spans onto the new text at once.
+    private var indexText = ""
     /// Characters that currently carry syntax colors, as of the last paint.
     private var painted = NSRange(location: 0, length: 0)
     /// One color per token kind, shared by every span of that kind.
@@ -35,7 +37,7 @@ final class SyntaxHighlighter {
         self.editor = editor
         styler = EditorStyler(editor: editor)
         observer = NotificationCenter.default.addObserver(forName: NSTextView.didChangeNotification,
-            object: editor, queue: .main) { [weak self] _ in self?.refresh() }
+            object: editor, queue: .main) { [weak self] _ in self?.textDidChange() }
         refresh()
     }
     deinit {
@@ -43,20 +45,36 @@ final class SyntaxHighlighter {
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
         work?.cancel()
         cancellation?.cancel()
+        settle?.cancel()
     }
+    /// Every edit path (typing, multiple carets, moving lines, Replace All, undo) rewrites some span
+    /// of text, and TextKit drops temporary colors across all of it. Move the existing spans onto the
+    /// new text and repaint right away, so only new characters wait for the next analysis.
+    private func textDidChange() {
+        guard let editor else { return }
+        let text = Self.copy(editor)
+        if index.count > 0 {
+            index = index.mapped(through: SyntaxDiff.edits(from: indexText, to: text),
+                                 old: indexText as NSString, new: text as NSString)
+        }
+        indexText = text
+        paint(force: true)
+        refresh(text: text)
+    }
+    /// NSTextView.string is the text storage's live backing string; diffs and background work
+    /// need text that stays put.
+    private static func copy(_ editor: NSTextView) -> String { NSString(string: editor.string) as String }
     /// Pass `settled` to accept whatever detection finds; otherwise a small edit keeps the current format.
-    func refresh(settled: Bool = false) {
+    func refresh(settled: Bool = false, text: String? = nil) {
         work?.cancel()
         cancellation?.cancel()
         settle?.cancel()
         settle = nil
         revision += 1
         guard let editor else { return }
-        index = SyntaxSpanIndex()
-        // TextKit adjusts existing temporary ranges while typing. Keep those colors
-        // until the replacement result is ready, avoiding a flash on every keystroke.
+        // Existing colors stay (moved through each edit) until the replacement result is ready.
         analyzing = true
-        let version = revision, snapshot = editor.string, forced = override, token = FindCancellation()
+        let version = revision, snapshot = text ?? Self.copy(editor), forced = override, token = FindCancellation()
         let current = language, previous = analyzed
         cancellation = token
         let task = DispatchWorkItem { [weak self] in
@@ -68,7 +86,7 @@ final class SyntaxHighlighter {
                 let detected = SyntaxEngine.detectLanguage(snapshot, cancelled: { token.isCancelled })
                 guard !token.isCancelled else { return }
                 if !settled, current != .plain, detected != current, !snapshot.isEmpty,
-                   Self.isSmallEdit(from: previous, to: snapshot) {
+                   SyntaxHighlighterRules.isTypingEdit(from: previous, to: snapshot) {
                     deferred = true
                 }
                 chosen = deferred ? current : detected
@@ -81,6 +99,7 @@ final class SyntaxHighlighter {
                 guard let self, self.revision == version else { return }
                 self.language = result.language
                 self.index = index
+                self.indexText = snapshot
                 self.analyzed = snapshot
                 self.analyzing = false
                 self.work = nil
@@ -103,18 +122,7 @@ final class SyntaxHighlighter {
     }
     /// How long typing must pause before a different detected format replaces the current one.
     static let settleDelay: TimeInterval = 0.8
-    /// Edits up to this many UTF-16 units on either side count as typing; larger ones (pastes,
-    /// replacing the whole note) switch format at once.
-    static let typingEditLimit = 32
-    private static func isSmallEdit(from old: String, to new: String) -> Bool {
-        let a = Array(old.utf16), b = Array(new.utf16)
-        let shorter = min(a.count, b.count)
-        var prefix = 0
-        while prefix < shorter && a[prefix] == b[prefix] { prefix += 1 }
-        var suffix = 0
-        while suffix < shorter - prefix && a[a.count - 1 - suffix] == b[b.count - 1 - suffix] { suffix += 1 }
-        return a.count - prefix - suffix <= typingEditLimit && b.count - prefix - suffix <= typingEditLimit
-    }
+
     /// Analyzes on the main thread, for a newly opened small note that should appear fully styled.
     func analyzeNow() {
         work?.cancel()
@@ -125,10 +133,12 @@ final class SyntaxHighlighter {
         settle = nil
         revision += 1
         guard let editor else { return }
-        let result = SyntaxEngine.analyze(editor.string, language: override)
+        let text = Self.copy(editor)
+        let result = SyntaxEngine.analyze(text, language: override)
         language = result.language
         index = SyntaxSpanIndex(result.spans)
-        analyzed = editor.string
+        indexText = text
+        analyzed = indexText
         analyzing = false
         styler.apply(result.styles)
         paint(force: true)
@@ -151,10 +161,12 @@ final class SyntaxHighlighter {
         paint(force: true)
     }
     /// Colors the visible text plus one screen either side. Unless forced, scrolling within
-    /// the painted margin costs nothing. While an edit is analyzed the old colors stay put.
+    /// the painted margin costs nothing. While an edit is analyzed the moved colors stay put.
     func paint(force: Bool = false) {
-        guard force || !analyzing, let editor, let manager = editor.layoutManager,
+        guard let editor, let manager = editor.layoutManager,
               let container = editor.textContainer, let length = editor.textStorage?.length else { return }
+        // Spans for other text (set without an edit notification) wait for their analysis.
+        guard (indexText as NSString).length == length else { return }
         let origin = editor.textContainerOrigin
         func characters(in rect: NSRect) -> NSRange {
             let glyphs = manager.glyphRange(forBoundingRect: rect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)

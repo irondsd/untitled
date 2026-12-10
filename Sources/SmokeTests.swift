@@ -1392,6 +1392,80 @@ extension AppDelegate {
                     "binary plists report a specific error without opening a text tab")
                 try check(try Data(contentsOf: binaryURL) == binaryData, "rejecting a binary plist leaves its file intact")
                 // Long notes color only the visible text and a margin, and repaint as they scroll.
+                // Edits that rewrite a span of text (many carets, moving lines, undo) keep the colors of
+                // every character they leave alone, immediately and in every format.
+                let deployYAML = (["ongrid", "landing", "contract-services"].map {
+                    "- role: deploy-k8s-spec\n  kubernetes_namespace: \"{{ k8s_namespace }}\"\n  tags: [apps, \($0)]\n  vars:\n    deployment_name: \($0)\n"
+                }).joined(separator: "\n")
+                let spanFixtures: [(NoteLanguage, String)] = [
+                    (.yaml, deployYAML),
+                    (.javascript, "const name = 'api';\nfunction run(count: number) {\n  return `n ${count}`;\n}\n// done\n"),
+                    (.markdown, "# Title\n\nSome **bold** and `code` text.\n\n- item one\n- item two\n"),
+                    (.json, "{\n  \"name\": \"api\",\n  \"count\": 42,\n  \"enabled\": true\n}\n"),
+                    (.css, ".box {\n  color: red;\n  margin: 0 4px;\n}\n/* note */\n"),
+                    (.bash, "#!/bin/bash\nset -e\nif [[ -f \"$file\" ]]; then\n  echo \"ok\" 2>&1\nfi\n"),
+                    (.html, "<!DOCTYPE html>\n<div class=\"box\">\n  <p>Hello</p>\n</div>\n"),
+                    (.csv, "name,city,count\nAda,Paris,12\nGrace,London,7\n"),
+                ]
+                for (language, source) in spanFixtures {
+                    newTab(nil)
+                    let spanID = currentID!, spanPane = editors[currentID!]!, spanView = editors[currentID!]!.textView as! EditorTextView
+                    spanView.insertText(source, replacementRange: NSRange(location: 0, length: 0))
+                    try await waitForSyntax(spanPane)
+                    @MainActor func colors() -> [NSColor?] {
+                        (0..<(spanView.string as NSString).length).map {
+                            spanView.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: $0, effectiveRange: nil) as? NSColor
+                        }
+                    }
+                    let original = colors()
+                    try check(spanPane.syntax.language == language && original.contains { $0 != nil }, "\(language) fixture is detected and colored")
+                    // Type at the end of every line, as with Command-clicked carets.
+                    let text = NSString(string: spanView.string)
+                    var ends: [Int] = []
+                    text.enumerateSubstrings(in: NSRange(location: 0, length: text.length), options: [.byLines, .substringNotRequired]) { _, line, _, _ in
+                        if line.length > 0 { ends.append(NSMaxRange(line)) }
+                    }
+                    spanView.undoManager?.removeAllActions()
+                    spanView.breakUndoCoalescing()
+                    spanView.setSelectedRange(NSRange(location: ends[0], length: 0))
+                    for end in ends.dropFirst() { spanView.commandClickCaret(at: end) }
+                    spanView.insertText(" ", replacementRange: NSRange(location: NSNotFound, length: 0))
+                    let typed = colors()
+                    var oldToNew: [Int] = [], shift = 0
+                    let expected = NSMutableString(string: text)
+                    for end in ends.reversed() { expected.insert(" ", at: end) }
+                    for position in 0..<text.length {
+                        while shift < ends.count && ends[shift] <= position { shift += 1 }
+                        oldToNew.append(position + shift)
+                    }
+                    try check(spanView.string == expected as String, "\(language) types at every caret")
+                    try check(spanPane.syntax.isHighlighting && (0..<text.length).allSatisfy { typed[oldToNew[$0]] === original[$0] },
+                        "\(language) keeps every untouched color while many carets type, before analysis")
+                    // Let the run loop close the typing's undo group, as a real keystroke would.
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                    let beforeUndo = colors()
+                    spanView.undoManager?.undo()
+                    try check(spanView.string == source, "\(language) undoes a many-caret edit in one step")
+                    let undone = colors()
+                    let lost = (0..<undone.count).filter { undone[$0] !== beforeUndo[oldToNew[$0]] }
+                    try check(lost.isEmpty, "\(language) keeps its colors through undoing a many-caret edit")
+                    try await waitForSyntax(spanPane)
+                    try check(spanPane.syntax.language == language, "\(language) keeps its format through many-caret typing")
+                    // Moving a line rewrites both lines as one edit; lines below keep their colors.
+                    let beforeMove = colors()
+                    let lastLine = text.lineRange(for: NSRange(location: text.length - 1, length: 0))
+                    spanView.setSelectedRange(NSRange(location: 0, length: 0))
+                    spanView.swapLineDown(nil)
+                    let moved = colors()
+                    try check(spanView.string != source && moved.count == beforeMove.count && (lastLine.location..<NSMaxRange(lastLine)).allSatisfy { moved[$0] === beforeMove[$0] }
+                        && moved.contains { $0 != nil }, "\(language) keeps colors outside moved lines, before analysis")
+                    try await waitForSyntax(spanPane)
+                    spanView.undoManager?.undo()
+                    try await waitForSyntax(spanPane)
+                    try check(spanView.string == source && spanPane.syntax.language == language && colors().elementsEqual(original) { $0 == $1 },
+                        "\(language) analysis after moving and undoing restores the original colors")
+                    try close(spanID)
+                }
                 newTab(nil)
                 let longID = currentID!, longPane = editors[currentID!]!, longView = editors[currentID!]!.textView
                 let longNote = (0..<4000).map { "key\($0): value \($0)\n" }.joined()
